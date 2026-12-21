@@ -1,0 +1,71 @@
+{
+  "name": "@runwayml/cli",
+  "version": "0.1.0",
+  "description": "Schema-driven CLI for the Runway Public API",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/runwayml/cli#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/runwayml/cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/runwayml/cli/issues"
+  },
+  "keywords": [
+    "runway",
+    "runwayml",
+    "cli",
+    "ai",
+    "video",
+    "image",
+    "audio",
+    "mesh",
+    "api"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "bin": {
+    "runway": "./dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "lint": "biome lint .",
+    "format": "biome format --write .",
+    "check": "biome check .",
+    "prepublishOnly": "npm run typecheck && npm run check && npm test && npm run build",
+    "build:binary": "bun build ./src/index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile ./dist-bin/runway",
+    "build:binary:darwin-arm64": "bun build ./src/index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target=bun-darwin-arm64 --outfile ./dist-bin/runway-darwin-arm64",
+    "build:binary:darwin-x64": "bun build ./src/index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target=bun-darwin-x64 --outfile ./dist-bin/runway-darwin-x64",
+    "build:binary:linux-x64": "bun build ./src/index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target=bun-linux-x64 --outfile ./dist-bin/runway-linux-x64",
+    "build:binary:linux-arm64": "bun build ./src/index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target=bun-linux-arm64 --outfile ./dist-bin/runway-linux-arm64",
+    "build:binary:windows-x64": "bun build ./src/index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target=bun-windows-x64 --outfile ./dist-bin/runway-windows-x64.exe",
+    "build:binaries": "npm run build:binary:darwin-arm64 && npm run build:binary:darwin-x64 && npm run build:binary:linux-x64 && npm run build:binary:linux-arm64 && npm run build:binary:windows-x64"
+  },
+  "dependencies": {
+    "@runwayml/sdk": "^4.31.1",
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "commander": "^13.1.0",
+    "ora": "^8.2.0",
+    "picocolors": "^1.1.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.9",
+    "@types/node": "^22.10.0",
+    "tsup": "^9.0.0",
+    "typescript": "^5.7.3",
+    "vitest": "^5.1.2"
+  }
+}

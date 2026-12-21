@@ -1,0 +1,243 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry-run mode (always enforced on manual dispatch — verifies, builds binaries, and uploads artifacts without publishing)"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && 'publish' || github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Release
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'runwayml/cli'
+    runs-on: ubuntu-latest
+    outputs:
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Verify release version and prerelease classification
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN" != "true" ]; then
+            echo "Error: Manual workflow_dispatch only supports dry_run=true. Real releases require pushing a v* tag to runwayml/cli." >&2
+            exit 1
+          fi
+
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [[ ! "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Invalid SemVer package.json version ($PKG_VERSION)" >&2
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG_VERSION="${REF_NAME#v}"
+            if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+              echo "Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)" >&2
+              exit 1
+            fi
+          else
+            echo "Dry-run dispatch on ${REF_NAME} for package.json version ${PKG_VERSION} (skipping tag match)."
+          fi
+
+          # Strip SemVer build metadata (+...) before checking for prerelease (-) per SemVer 2.0.0 §10
+          VERSION_WITHOUT_BUILD="${PKG_VERSION%%+*}"
+          if [[ "$VERSION_WITHOUT_BUILD" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint & format check
+        run: npm run check
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build npm bundle
+        run: npm run build
+
+      - name: Preview npm package tarball
+        run: npm pack --dry-run
+
+  build-binaries:
+    name: Build Standalone Binaries
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'runwayml/cli'
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Compile cross-platform binaries
+        run: npm run build:binaries
+
+      - name: Smoke test Linux x64 binary
+        run: |
+          ./dist-bin/runway-linux-x64 --version
+          ./dist-bin/runway-linux-x64 --help > /dev/null
+
+      - name: Generate SHA256SUMS
+        working-directory: dist-bin
+        run: |
+          sha256sum \
+            runway-darwin-arm64 \
+            runway-darwin-x64 \
+            runway-linux-x64 \
+            runway-linux-arm64 \
+            runway-windows-x64.exe > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-binaries
+          path: |
+            dist-bin/runway-darwin-arm64
+            dist-bin/runway-darwin-x64
+            dist-bin/runway-linux-x64
+            dist-bin/runway-linux-arm64
+            dist-bin/runway-windows-x64.exe
+            dist-bin/SHA256SUMS
+
+      - name: Write dry-run summary
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PKG_VERSION: ${{ needs.verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+        run: |
+          {
+            echo "### Release Dry Run Complete"
+            echo "- Repository: \`${GITHUB_REPOSITORY}\`"
+            echo "- Ref: \`${GITHUB_REF_NAME}\`"
+            echo "- Version: \`${PKG_VERSION}\` (prerelease: \`${IS_PRERELEASE}\`)"
+            echo "- Artifacts uploaded: \`release-binaries\` (all 5 targets + \`SHA256SUMS\`)"
+            echo "- Publishing skipped: \`github-release\` and \`publish-npm\` only run on \`v*\` tag pushes in \`runwayml/cli\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  github-release:
+    name: Create GitHub Release
+    if: github.event_name == 'push' && github.repository == 'runwayml/cli'
+    needs: [verify, build-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-binaries
+          path: release-assets
+
+      - name: Upload assets to draft GitHub Release
+        uses: softprops/action-gh-release@6da8fa9354ddfdc4aeace5fc48d7f679b5214090 # v2.4.1
+        with:
+          draft: true
+          generate_release_notes: true
+          prerelease: ${{ needs.verify.outputs.is_prerelease == 'true' }}
+          files: |
+            release-assets/runway-darwin-arm64
+            release-assets/runway-darwin-x64
+            release-assets/runway-linux-x64
+            release-assets/runway-linux-arm64
+            release-assets/runway-windows-x64.exe
+            release-assets/SHA256SUMS
+
+      - name: Publish GitHub Release once all assets are uploaded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: gh release edit "$TAG_NAME" --repo "$GH_REPO" --draft=false
+
+  publish-npm:
+    name: Publish to npm
+    if: github.event_name == 'push' && github.repository == 'runwayml/cli'
+    needs: [verify, build-binaries, github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Publish @runwayml/cli via npm Trusted Publishing (OIDC)
+        env:
+          npm_config_registry: https://registry.npmjs.org
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+        run: |
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            DIST_TAG="next"
+          else
+            DIST_TAG="latest"
+          fi
+          npm publish --provenance --access public --tag "$DIST_TAG"
