@@ -5,6 +5,7 @@ import {
   detectInstallMethod,
   getUpdateCheckCachePath,
   getUpgradeCommand,
+  isHomebrewBinaryPath,
   isNewerVersion,
   readUpdateCheckCache,
   shouldCheckForUpdates,
@@ -35,21 +36,106 @@ describe('updateCheck', () => {
     expect(isNewerVersion('not-a-version', '0.1.0')).toBe(false);
   });
 
-  it('detects npm vs standalone binary install method and selects the right upgrade command', () => {
+  it('detects npm, standalone binary, and Homebrew install methods and selects the right upgrade command', () => {
+    const identity = (p: string) => p;
+
     expect(
-      detectInstallMethod({ execPath: '/usr/local/bin/node', argv1: '/path/to/dist/index.js' })
+      detectInstallMethod({
+        execPath: '/usr/local/bin/node',
+        argv1: '/path/to/dist/index.js',
+        env: {},
+        realpath: identity,
+      })
+    ).toBe('npm');
+    expect(
+      detectInstallMethod({
+        execPath: '/opt/homebrew/Cellar/node/22.14.0/bin/node',
+        argv1: '/opt/homebrew/lib/node_modules/@runwayml/cli/dist/index.js',
+        env: {},
+        realpath: identity,
+      })
     ).toBe('npm');
     expect(
       detectInstallMethod({
         execPath: '/Users/me/.local/bin/runway',
         argv1: '/$bunfs/root/index.js',
+        env: {},
+        realpath: identity,
+      })
+    ).toBe('binary');
+    // Standalone binary installed into /usr/local/bin via install.sh must NOT be misclassified as Homebrew
+    expect(
+      detectInstallMethod({
+        execPath: '/usr/local/bin/runway',
+        argv1: '/$bunfs/root/index.js',
+        env: {},
+        realpath: identity,
       })
     ).toBe('binary');
     expect(
-      detectInstallMethod({ execPath: 'C:\\tools\\runway.exe', argv1: 'B:/~BUN/root/index.js' })
+      detectInstallMethod({
+        execPath: '/opt/homebrew/bin/runway',
+        argv1: '/$bunfs/root/index.js',
+        env: {},
+        realpath: identity,
+      })
+    ).toBe('binary');
+    expect(
+      detectInstallMethod({
+        execPath: 'C:\\tools\\runway.exe',
+        argv1: 'B:/~BUN/root/index.js',
+        env: {},
+        realpath: identity,
+      })
     ).toBe('binary');
 
+    // Homebrew installs across Apple Silicon, Intel macOS, Linuxbrew, and custom HOMEBREW_PREFIX
+    expect(
+      detectInstallMethod({
+        execPath: '/opt/homebrew/bin/runway',
+        argv1: '/$bunfs/root/index.js',
+        env: {},
+        realpath: p =>
+          p === '/opt/homebrew/bin/runway' ? '/opt/homebrew/Cellar/runway/0.1.0/bin/runway' : p,
+      })
+    ).toBe('homebrew');
+    expect(
+      detectInstallMethod({
+        execPath: '/usr/local/Cellar/runway/0.1.0/bin/runway',
+        argv1: '/$bunfs/root/index.js',
+        env: {},
+        realpath: identity,
+      })
+    ).toBe('homebrew');
+    expect(
+      detectInstallMethod({
+        execPath: '/home/linuxbrew/.linuxbrew/bin/runway',
+        argv1: '/$bunfs/root/index.js',
+        env: {},
+        realpath: p =>
+          p === '/home/linuxbrew/.linuxbrew/bin/runway'
+            ? '/home/linuxbrew/.linuxbrew/Cellar/runway/0.2.0/bin/runway'
+            : p,
+      })
+    ).toBe('homebrew');
+    expect(
+      detectInstallMethod({
+        execPath: '/custom/brew/bin/runway',
+        argv1: '/$bunfs/root/index.js',
+        env: { HOMEBREW_PREFIX: '/custom/brew' },
+        realpath: p =>
+          p === '/custom/brew/bin/runway' ? '/custom/brew/Cellar/runway/0.3.0/bin/runway' : p,
+      })
+    ).toBe('homebrew');
+    expect(
+      isHomebrewBinaryPath('/opt/homebrew/Cellar/other/1.0.0/bin/runway', {
+        env: {},
+        realpath: identity,
+      })
+    ).toBe(false);
+
     expect(getUpgradeCommand('npm')).toBe('npm install -g @runwayml/cli@latest');
+    expect(getUpgradeCommand('homebrew')).toBe('brew upgrade runwayml/tap/runway');
     expect(getUpgradeCommand('binary', undefined, undefined, 'darwin')).toBe(
       'curl -fsSL https://raw.githubusercontent.com/runwayml/cli/main/install.sh | sh'
     );
@@ -144,6 +230,18 @@ describe('updateCheck', () => {
     expect(err2.toString()).toContain(
       'curl -fsSL https://raw.githubusercontent.com/runwayml/cli/main/install.sh | sh'
     );
+
+    // 2a. Homebrew install shows `brew upgrade runwayml/tap/runway`
+    const errBrew = new MemoryWritable();
+    const codeBrew = await runCli(['models', 'list'], {
+      ...baseCtx,
+      installMethod: 'homebrew',
+      stdout: new MemoryWritable(),
+      stderr: errBrew,
+    });
+    expect(codeBrew).toBe(0);
+    expect(registryCalls).toBe(1);
+    expect(errBrew.toString()).toContain('brew upgrade runwayml/tap/runway');
 
     // 2b. No notice when installed version is already at or above the cached latest version
     const errCurrent = new MemoryWritable();

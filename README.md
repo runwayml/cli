@@ -14,6 +14,19 @@ The official command-line interface for the [Runway Public API](https://docs.dev
 
 ## Installation
 
+### Homebrew (macOS & Linux)
+
+```bash
+brew install runwayml/tap/runway
+```
+
+To upgrade or uninstall:
+
+```bash
+brew upgrade runwayml/tap/runway
+brew uninstall runway
+```
+
 ### npm / npx (Node.js >= 20)
 
 ```bash

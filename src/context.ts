@@ -5,6 +5,7 @@ import type { PathOptions } from './config/paths.js';
 import { createDebugFetch } from './output/debug.js';
 
 export type OutputFormat = 'text' | 'json';
+export type InstallMethod = 'npm' | 'binary' | 'homebrew';
 
 export interface CliContext {
   stdout: Writable;
@@ -28,7 +29,7 @@ export interface CliContext {
   readStdin?: () => string;
   createClient: (opts: RunwayClientOptions) => RunwayClient;
   onSigint?: (handler: () => void) => () => void;
-  installMethod?: 'npm' | 'binary';
+  installMethod?: InstallMethod;
 }
 
 export class CliExitError extends Error {

@@ -1,6 +1,6 @@
 {
   "name": "@runwayml/cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Schema-driven CLI for the Runway Public API",
   "license": "Apache-2.0",
   "homepage": "https://github.com/runwayml/cli#readme",

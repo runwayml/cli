@@ -3,7 +3,7 @@ import path from 'node:path';
 import pc from 'picocolors';
 import type { FetchLike } from './client/runway.js';
 import { getCacheDir } from './config/paths.js';
-import { type CliContext, isJsonMode } from './context.js';
+import { type CliContext, type InstallMethod, isJsonMode } from './context.js';
 import { logDebug } from './output/debug.js';
 import { writeStderr } from './output/format.js';
 import { CLI_NAME, CLI_REPO, CLI_VERSION } from './version.js';
@@ -11,6 +11,7 @@ import { CLI_NAME, CLI_REPO, CLI_VERSION } from './version.js';
 export const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const UPDATE_CHECK_TIMEOUT_MS = 1500;
 export const NPM_REGISTRY_BASE_URL = 'https://registry.npmjs.org';
+export const HOMEBREW_FORMULA = 'runwayml/tap/runway';
 
 export interface UpdateCheckCache {
   lastCheckedAt: number;
@@ -103,19 +104,79 @@ export function isNewerVersion(latest: string, current: string): boolean {
   return currentIsPrerelease;
 }
 
+const KNOWN_HOMEBREW_PREFIXES = ['/opt/homebrew', '/usr/local', '/home/linuxbrew/.linuxbrew'];
+
+function normalizePosixPath(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+/g, '/');
+}
+
+function safeRealpath(target: string, realpathImpl: (p: string) => string): string {
+  try {
+    return realpathImpl(target);
+  } catch {
+    return target;
+  }
+}
+
+export function isHomebrewBinaryPath(
+  execPath: string,
+  opts?: {
+    env?: NodeJS.ProcessEnv;
+    realpath?: (p: string) => string;
+  }
+): boolean {
+  if (!execPath) {
+    return false;
+  }
+  const realpathImpl = opts?.realpath ?? fs.realpathSync;
+  const resolved = normalizePosixPath(safeRealpath(execPath, realpathImpl));
+
+  const prefixes = [...KNOWN_HOMEBREW_PREFIXES];
+  const customPrefix = opts?.env?.HOMEBREW_PREFIX?.trim();
+  if (customPrefix && path.isAbsolute(customPrefix)) {
+    prefixes.push(customPrefix);
+    const resolvedPrefix = safeRealpath(customPrefix, realpathImpl);
+    if (resolvedPrefix !== customPrefix) {
+      prefixes.push(resolvedPrefix);
+    }
+  }
+
+  for (const prefix of prefixes) {
+    const cleanPrefix = normalizePosixPath(prefix).replace(/\/+$/, '');
+    if (!cleanPrefix) {
+      continue;
+    }
+    const cellarPrefix = `${cleanPrefix}/Cellar/runway/`;
+    if (resolved.startsWith(cellarPrefix)) {
+      const remainder = resolved.slice(cellarPrefix.length);
+      if (/^[^/]+\/bin\/runway$/i.test(remainder)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 export function detectInstallMethod(opts?: {
-  override?: 'npm' | 'binary';
+  override?: InstallMethod;
   execPath?: string;
   argv1?: string;
-}): 'npm' | 'binary' {
+  env?: NodeJS.ProcessEnv;
+  realpath?: (p: string) => string;
+}): InstallMethod {
   if (opts?.override) {
     return opts.override;
+  }
+  const execPath = opts?.execPath ?? process.execPath ?? '';
+  if (isHomebrewBinaryPath(execPath, { env: opts?.env ?? process.env, realpath: opts?.realpath })) {
+    return 'homebrew';
   }
   const argv1 = opts?.argv1 ?? process.argv[1] ?? '';
   if (argv1.includes('$bunfs') || argv1.includes('~BUN')) {
     return 'binary';
   }
-  const execBase = path.basename(opts?.execPath ?? process.execPath ?? '');
+  const execBase = path.basename(execPath);
   if (/^runway(\.exe)?$/i.test(execBase)) {
     return 'binary';
   }
@@ -123,11 +184,14 @@ export function detectInstallMethod(opts?: {
 }
 
 export function getUpgradeCommand(
-  installMethod: 'npm' | 'binary',
+  installMethod: InstallMethod,
   packageName = CLI_NAME,
   repo = CLI_REPO,
   platform: NodeJS.Platform = process.platform
 ): string {
+  if (installMethod === 'homebrew') {
+    return `brew upgrade ${HOMEBREW_FORMULA}`;
+  }
   if (installMethod === 'binary') {
     if (platform === 'win32') {
       return `https://github.com/${repo}/releases/latest`;
@@ -320,7 +384,7 @@ export function startUpdateCheck(ctx: CliContext, opts?: UpdateCheckOptions): Up
       if (!latestVersion || !isNewerVersion(latestVersion, currentVersion)) {
         return;
       }
-      const method = detectInstallMethod({ override: ctx.installMethod });
+      const method = detectInstallMethod({ override: ctx.installMethod, env: ctx.env });
       const upgradeCommand = getUpgradeCommand(method, packageName, repo, platform);
       writeStderr(
         ctx,

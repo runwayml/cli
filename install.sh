@@ -48,6 +48,26 @@ is_npm_shim() {
   return 1
 }
 
+is_homebrew_link() {
+  candidate="$1"
+  if [ -L "$candidate" ]; then
+    link_target="$(readlink "$candidate" 2>/dev/null || true)"
+    case "$link_target" in
+      *Cellar/runway/*)
+        return 0
+        ;;
+    esac
+  fi
+  parent_dir="$(dirname "$candidate")"
+  resolved_dir="$(cd "$parent_dir" 2>/dev/null && pwd -P || true)"
+  case "$resolved_dir" in
+    */Cellar/runway/* | */Cellar/runway)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 check_linux_libc() {
   is_musl=0
   if command -v ldd >/dev/null 2>&1; then
@@ -143,6 +163,9 @@ main() {
   TARGET="${INSTALL_DIR}/runway"
   if [ -d "$TARGET" ]; then
     err "Cannot install to ${TARGET}: a directory already exists at that path."
+  fi
+  if is_homebrew_link "$TARGET"; then
+    err "Cannot overwrite ${TARGET}: it appears to be a Homebrew install. Upgrade with \`brew upgrade runwayml/tap/runway\`, uninstall it first (\`brew uninstall runway\`), or set RUNWAY_INSTALL_DIR to a separate directory."
   fi
   if { [ -f "$TARGET" ] || [ -L "$TARGET" ]; } && is_npm_shim "$TARGET"; then
     err "Cannot overwrite ${TARGET}: it appears to be an npm/script install. Uninstall it first (\`npm uninstall -g @runwayml/cli\`) or set RUNWAY_INSTALL_DIR to a separate directory."

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry-run mode (always enforced on manual dispatch — verifies, builds binaries, and uploads artifacts without publishing)"
+        description: "Dry-run mode (always enforced on manual dispatch — verifies, builds binaries, renders Homebrew formula, and uploads artifacts without publishing)"
         type: boolean
         required: false
         default: true
@@ -26,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      is_stable_semver: ${{ steps.version.outputs.is_stable_semver }}
       version: ${{ steps.version.outputs.version }}
 
     steps:
@@ -77,8 +78,40 @@ jobs:
             IS_PRERELEASE="false"
           fi
 
+          # Homebrew tap updates apply only to strict MAJOR.MINOR.PATCH releases (no prerelease/build metadata)
+          if [[ "$PKG_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            IS_STABLE_SEMVER="true"
+          else
+            IS_STABLE_SEMVER="false"
+          fi
+
           echo "version=${PKG_VERSION}" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "is_stable_semver=${IS_STABLE_SEMVER}" >> "$GITHUB_OUTPUT"
+
+      - name: Check Homebrew tap GitHub App configuration
+        id: homebrew-config
+        if: github.repository == 'runwayml/cli' && steps.version.outputs.is_stable_semver == 'true'
+        env:
+          HAS_APP_ID: ${{ secrets.HOMEBREW_TAP_APP_ID != '' }}
+          HAS_PRIVATE_KEY: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_APP_ID" != "$HAS_PRIVATE_KEY" ]; then
+            echo "Error: Incomplete Homebrew tap GitHub App configuration — both HOMEBREW_TAP_APP_ID and HOMEBREW_TAP_APP_PRIVATE_KEY must be set in ${GITHUB_REPOSITORY}." >&2
+            exit 1
+          fi
+          echo "configured=${HAS_APP_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Preflight Homebrew tap GitHub App credentials
+        if: github.repository == 'runwayml/cli' && steps.version.outputs.is_stable_semver == 'true' && steps.homebrew-config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.HOMEBREW_TAP_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: runwayml
+          repositories: homebrew-tap
+          permission-contents: ${{ github.event_name == 'push' && 'write' || 'read' }}
 
       - name: Install dependencies
         run: npm ci
@@ -143,6 +176,17 @@ jobs:
             runway-windows-x64.exe > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Render and validate Homebrew formula
+        if: needs.verify.outputs.is_stable_semver == 'true'
+        env:
+          PKG_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-bin/Formula
+          node scripts/render-homebrew-formula.mjs --version "$PKG_VERSION" \
+            < dist-bin/SHA256SUMS > dist-bin/Formula/runway.rb
+          ruby -c dist-bin/Formula/runway.rb
+
       - name: Upload release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -155,19 +199,32 @@ jobs:
             dist-bin/runway-windows-x64.exe
             dist-bin/SHA256SUMS
 
+      - name: Upload Homebrew formula artifact
+        if: needs.verify.outputs.is_stable_semver == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: homebrew-formula
+          path: dist-bin/Formula/runway.rb
+
       - name: Write dry-run summary
         if: github.event_name == 'workflow_dispatch'
         env:
           PKG_VERSION: ${{ needs.verify.outputs.version }}
           IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+          IS_STABLE_SEMVER: ${{ needs.verify.outputs.is_stable_semver }}
         run: |
+          if [ "$IS_STABLE_SEMVER" = "true" ]; then
+            ARTIFACTS="\`release-binaries\` (5 targets + \`SHA256SUMS\`) and \`homebrew-formula\` (\`Formula/runway.rb\`)"
+          else
+            ARTIFACTS="\`release-binaries\` (5 targets + \`SHA256SUMS\`)"
+          fi
           {
             echo "### Release Dry Run Complete"
             echo "- Repository: \`${GITHUB_REPOSITORY}\`"
             echo "- Ref: \`${GITHUB_REF_NAME}\`"
-            echo "- Version: \`${PKG_VERSION}\` (prerelease: \`${IS_PRERELEASE}\`)"
-            echo "- Artifacts uploaded: \`release-binaries\` (all 5 targets + \`SHA256SUMS\`)"
-            echo "- Publishing skipped: \`github-release\` and \`publish-npm\` only run on \`v*\` tag pushes in \`runwayml/cli\`."
+            echo "- Version: \`${PKG_VERSION}\` (prerelease: \`${IS_PRERELEASE}\`, homebrew formula rendered: \`${IS_STABLE_SEMVER}\`)"
+            echo "- Artifacts uploaded: ${ARTIFACTS}"
+            echo "- Publishing skipped: \`github-release\`, \`publish-npm\`, and \`update-homebrew\` only run on \`v*\` tag pushes in \`runwayml/cli\`."
           } >> "$GITHUB_STEP_SUMMARY"
 
   github-release:
@@ -241,3 +298,141 @@ jobs:
             DIST_TAG="latest"
           fi
           npm publish --provenance --access public --tag "$DIST_TAG"
+
+  update-homebrew:
+    name: Update Homebrew Tap
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'runwayml/cli' &&
+      needs.verify.outputs.is_stable_semver == 'true'
+    needs: [verify, build-binaries, github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check Homebrew tap GitHub App configuration
+        id: config
+        env:
+          HAS_APP_ID: ${{ secrets.HOMEBREW_TAP_APP_ID != '' }}
+          HAS_PRIVATE_KEY: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_APP_ID" != "$HAS_PRIVATE_KEY" ]; then
+            echo "Error: Incomplete Homebrew tap GitHub App configuration — both HOMEBREW_TAP_APP_ID and HOMEBREW_TAP_APP_PRIVATE_KEY must be set in ${GITHUB_REPOSITORY}." >&2
+            exit 1
+          fi
+          if [ "$HAS_APP_ID" != "true" ]; then
+            echo "::warning::HOMEBREW_TAP_APP_ID and HOMEBREW_TAP_APP_PRIVATE_KEY are not configured; skipping Homebrew tap update for runwayml/homebrew-tap."
+            {
+              echo "### Homebrew Tap Update Skipped"
+              echo "- Secrets \`HOMEBREW_TAP_APP_ID\` and \`HOMEBREW_TAP_APP_PRIVATE_KEY\` are not configured in \`${GITHUB_REPOSITORY}\`."
+              echo "- Configure an org-owned GitHub App installed on \`runwayml/homebrew-tap\` (Contents: Read and write) and set both secrets to enable automated formula updates."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint GitHub App installation token for runwayml/homebrew-tap
+        id: app-token
+        if: steps.config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.HOMEBREW_TAP_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_TAP_APP_PRIVATE_KEY }}
+          owner: runwayml
+          repositories: homebrew-tap
+          permission-contents: write
+
+      - name: Download Homebrew formula artifact
+        if: steps.config.outputs.configured == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: homebrew-formula
+          path: homebrew-assets
+
+      - name: Push Formula/runway.rb to runwayml/homebrew-tap
+        if: steps.config.outputs.configured == 'true'
+        env:
+          TAP_REPO: runwayml/homebrew-tap
+          PKG_VERSION: ${{ needs.verify.outputs.version }}
+          TAP_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+
+          FORMULA_SRC="${GITHUB_WORKSPACE}/homebrew-assets/runway.rb"
+          if [ ! -f "$FORMULA_SRC" ]; then
+            echo "Error: Expected rendered formula at ${FORMULA_SRC}." >&2
+            exit 1
+          fi
+          ruby -c "$FORMULA_SRC"
+
+          # Build git auth arguments without embedding credentials in URLs or .git/config
+          AUTH_B64="$(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::${AUTH_B64}"
+          GIT_AUTH_ARGS=(-c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}")
+
+          TAP_DIR="${RUNNER_TEMP}/homebrew-tap"
+          rm -rf "$TAP_DIR"
+          git "${GIT_AUTH_ARGS[@]}" clone "https://github.com/${TAP_REPO}.git" "$TAP_DIR"
+          cd "$TAP_DIR"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          TAP_BRANCH="$(GH_TOKEN="$TAP_TOKEN" gh api "repos/${TAP_REPO}" --jq '.default_branch')"
+          if [ -z "$TAP_BRANCH" ] || [[ "$TAP_BRANCH" == -* ]] || [[ ! "$TAP_BRANCH" =~ ^[A-Za-z0-9._/+-]+$ ]] || [[ "$TAP_BRANCH" == *".."* ]]; then
+            echo "Error: Invalid default branch '${TAP_BRANCH}' returned for ${TAP_REPO}." >&2
+            exit 1
+          fi
+
+          if git show-ref --verify --quiet "refs/remotes/origin/${TAP_BRANCH}"; then
+            git checkout -B "$TAP_BRANCH" "refs/remotes/origin/${TAP_BRANCH}"
+          else
+            git checkout --orphan "$TAP_BRANCH"
+            git rm -rf --ignore-unmatch . >/dev/null 2>&1 || true
+          fi
+
+          # Avoid downgrading the tap if an older tag release is re-run
+          if [ -f Formula/runway.rb ]; then
+            CURRENT_TAP_VERSION="$(sed -n 's/^[[:space:]]*version "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"/\1/p' Formula/runway.rb | head -n 1)"
+            if [ -n "$CURRENT_TAP_VERSION" ]; then
+              IS_OLDER="$(node -e '
+                const parse = v => v.split(".").map(Number);
+                const [a1, a2, a3] = parse(process.argv[1]);
+                const [b1, b2, b3] = parse(process.argv[2]);
+                const cmp = a1 - b1 || a2 - b2 || a3 - b3;
+                process.stdout.write(cmp < 0 ? "true" : "false");
+              ' "$PKG_VERSION" "$CURRENT_TAP_VERSION")"
+              if [ "$IS_OLDER" = "true" ]; then
+                echo "Tap already has newer version ${CURRENT_TAP_VERSION} (> ${PKG_VERSION}); skipping update to avoid downgrade."
+                {
+                  echo "### Homebrew Tap Update Skipped (${TAP_REPO})"
+                  echo "- Current tap version \`${CURRENT_TAP_VERSION}\` is newer than \`${PKG_VERSION}\`; skipped to avoid downgrade."
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+          fi
+
+          mkdir -p Formula
+          cp "$FORMULA_SRC" Formula/runway.rb
+          git add Formula/runway.rb
+
+          if git diff --cached --quiet; then
+            echo "Formula/runway.rb in ${TAP_REPO} is already up to date for v${PKG_VERSION}."
+            exit 0
+          fi
+
+          git commit -m "runway ${PKG_VERSION}"
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          git "${GIT_AUTH_ARGS[@]}" push origin "HEAD:refs/heads/${TAP_BRANCH}"
+
+          {
+            echo "### Homebrew Tap Updated (${TAP_REPO})"
+            echo "- Branch: \`${TAP_BRANCH}\`"
+            echo "- Formula: \`Formula/runway.rb\`"
+            echo "- Version: \`${PKG_VERSION}\`"
+            echo "- Commit: \`${COMMIT_SHA:0:7}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
